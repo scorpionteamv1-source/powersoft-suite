@@ -356,6 +356,28 @@ static NSString* nl_brand_monogram() {
     return n.length ? [[n substringToIndex:1] uppercaseString] : @"M";
 }
 
+// ================================================================ menu
+// NeverLose-style shell: title bar, left icon rail, per-section content with a
+// header card, tab strip, Off/On pills, checkboxes and sliders. Laid out in a
+// 560x400 design space and scaled to the device, so one layout fits phone and
+// tablet. Everything that has a backend is wired; panes without one say so.
+static NSArray<NSString*>* gPrefKeys(void) {
+    static NSArray* a;
+    static dispatch_once_t o;
+    dispatch_once(&o, ^{
+        a = @[@"TIFFANY_esp_enable", @"TIFFANY_esp_box", @"TIFFANY_esp_name",
+              @"TIFFANY_esp_health", @"TIFFANY_esp_distance", @"TIFFANY_esp_lines",
+              @"TIFFANY_aim_enable", @"TIFFANY_drone_enable"];
+    });
+    return a;
+}
+static BOOL pref_b(NSString* k) { return [[NSUserDefaults standardUserDefaults] boolForKey:k]; }
+static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefaults] setBool:v forKey:k]; }
+
+#define UI_W 560.f
+#define UI_H 400.f
+#define NAV_W 72.f
+
 @interface NLMenu : NSObject
 + (instancetype)shared;
 @property (nonatomic,strong) UIWindow* win;
@@ -366,16 +388,12 @@ static NSString* nl_brand_monogram() {
 @property (nonatomic,strong) UILabel* acct;
 @property (nonatomic,strong) UITextField* lic;
 @property (nonatomic,strong) UILabel* licStatus;
+@property (nonatomic,strong) UIScrollView* content;
+@property (nonatomic,strong) NSMutableArray* navItems;
+@property (nonatomic,assign) NSInteger section;
 @property (nonatomic,assign) BOOL open;
-@property (nonatomic,strong) UIScrollView* contentView;
-@property (nonatomic,strong) UIView* tabBar;
-@property (nonatomic,strong) NSMutableArray* tabButtons;
-@property (nonatomic,assign) NSInteger tabIndex;
 @end
 
-// Pass-through window: the ESP overlay already lives at alert+1, so this one sits
-// level with it and must never eat game touches. Only the panel and the badge
-// claim a point; everything else returns nil and UIKit walks down to the game.
 @interface PSWin : UIWindow @end
 @implementation PSWin
 - (UIView*)hitTest:(CGPoint)point withEvent:(UIEvent*)event {
@@ -400,340 +418,441 @@ static NSString* nl_brand_monogram() {
 
 - (void)toast:(NSString*)t {
     self.status.text = t;
-    [UIView animateWithDuration:0.15 animations:^{ self.status.alpha = 1; }];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    [UIView animateWithDuration:0.12 animations:^{ self.status.alpha = 1; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [UIView animateWithDuration:0.3 animations:^{ self.status.alpha = 0; }];
     });
 }
 
-- (UILabel*)mkLabel:(NSString*)t frame:(CGRect)f size:(CGFloat)s color:(uint32_t)c bold:(BOOL)b {
-    UILabel* l = [[UILabel alloc] initWithFrame:f];
+// ---------------------------------------------------------------- primitives
+- (UILabel*)lab:(NSString*)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w h:(CGFloat)h s:(CGFloat)s c:(uint32_t)c b:(BOOL)b {
+    UILabel* l = [[UILabel alloc] initWithFrame:CGRectMake(x, y, w, h)];
     l.text = t; l.textColor = nl_col(c);
-    l.font = b ? [UIFont systemFontOfSize:s weight:UIFontWeightBold]
-               : [UIFont systemFontOfSize:s];
+    l.font = b ? [UIFont systemFontOfSize:s weight:UIFontWeightBold] : [UIFont systemFontOfSize:s];
     l.backgroundColor = UIColor.clearColor;
     return l;
 }
 
-- (UIButton*)stepBtn:(NSString*)t frame:(CGRect)f tag:(NSInteger)tag {
+- (UIView*)card:(CGRect)f {
+    UIView* v = [[UIView alloc] initWithFrame:f];
+    v.backgroundColor = nl_col(0x0B1524);
+    v.layer.cornerRadius = 8; v.layer.borderWidth = 1;
+    v.layer.borderColor = nl_col(0x22364F).CGColor;
+    return v;
+}
+
+// header card: "[Section]" + one-line description
+- (void)header:(NSString*)title sub:(NSString*)sub y:(CGFloat)y {
+    UIView* c = [self card:CGRectMake(0, y, UI_W - NAV_W - 16, 46)];
+    [c addSubview:[self lab:title x:14 y:7 w:c.bounds.size.width-28 h:16 s:10 c:0xDCE7F5 b:YES]];
+    [c addSubview:[self lab:sub x:14 y:23 w:c.bounds.size.width-28 h:16 s:9 c:0x8FA3BF b:NO]];
+    [self.content addSubview:c];
+}
+
+// tab strip: text tabs, active gets an accent underline
+- (void)tabs:(NSArray*)names index:(NSInteger)idx y:(CGFloat)y tag:(NSInteger)tag {
+    CGFloat x = 0;
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
+        CGFloat w = 22 + 7.0 * [(NSString*)names[i] length];
+        b.frame = CGRectMake(x, y, w, 24);
+        b.tag = 300 + tag * 10 + i;
+        [b setTitle:names[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+        BOOL on = (NSInteger)i == idx;
+        [b setTitleColor:(on ? nl_col(0xE6EFFB) : nl_col(0x6F86A6)) forState:UIControlStateNormal];
+        [b addTarget:self action:@selector(tabTapped:) forControlEvents:UIControlEventTouchUpInside];
+        UIView* u = [[UIView alloc] initWithFrame:CGRectMake(6, 23, w - 12, 1.5)];
+        u.backgroundColor = nl_col(0x3D7EFF); u.tag = 1; u.hidden = !on;
+        [b addSubview:u];
+        [self.content addSubview:b];
+        x += w + 4;
+    }
+}
+
+- (void)tabTapped:(UIButton*)b {
+    NSInteger local = (b.tag - 300) % 10;
+    NSInteger group = (b.tag - 300) / 10;
+    NSInteger base = group * 10 + 300;
+    for (UIView* v in self.content.subviews)
+        if ([v isKindOfClass:[UIButton class]] && v.tag >= base && v.tag < base + 10) {
+            BOOL on = (v.tag - 300) % 10 == local;
+            [(UIButton*)v setTitleColor:(on ? nl_col(0xE6EFFB) : nl_col(0x6F86A6)) forState:UIControlStateNormal];
+            [v viewWithTag:1].hidden = !on;
+        }
+}
+
+// Off / On pill. tag < 1000 -> index into gPrefKeys(); >=1000 -> CFG flags.
+- (UIView*)pill:(BOOL)on y:(CGFloat)y tag:(NSInteger)tag {
+    UIView* c = [[UIView alloc] initWithFrame:CGRectMake(UI_W - NAV_W - 16 - 62, y, 62, 22)];
+    c.backgroundColor = nl_col(0x0B1524);
+    c.layer.cornerRadius = 4; c.layer.borderWidth = 1;
+    c.layer.borderColor = nl_col(0x22364F).CGColor;
+    NSArray* t = @[@"Off", @"On"];
+    for (int i = 0; i < 2; ++i) {
+        UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(i * 30, 0, 30, 22);
+        b.tag = tag * 2 + i;
+        [b setTitle:t[i] forState:UIControlStateNormal];
+        b.titleLabel.font = [UIFont systemFontOfSize:9 weight:UIFontWeightSemibold];
+        [b addTarget:self action:@selector(pillTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [c addSubview:b];
+    }
+    [self paintPill:c on:on];
+    return c;
+}
+
+- (void)paintPill:(UIView*)c on:(BOOL)on {
+    for (UIButton* b in c.subviews) {
+        BOOL isOn = ((b.tag % 2) == 1);
+        BOOL active = (isOn == on);
+        b.backgroundColor = active ? nl_col(0x3D7EFF) : UIColor.clearColor;
+        [b setTitleColor:(active ? UIColor.whiteColor : nl_col(0x8FA3BF)) forState:UIControlStateNormal];
+    }
+}
+
+- (void)pillTapped:(UIButton*)b {
+    UIView* c = b.superview;
+    NSInteger tag = b.tag / 2;
+    BOOL on = (b.tag % 2) == 1;
+    [self paintPill:c on:on];
+    if (tag < 1000) {
+        if (tag < (NSInteger)gPrefKeys().count) pref_set(gPrefKeys()[tag], on);
+    } else {
+        NSInteger k = tag - 1000;
+        if (k == 1) { CFG.gallery = on; nl_save_bool(@"gallery", on); }
+        else if (k == 2) { CFG.autoswap = on; nl_save_bool(@"autoswap", on); }
+        else if (k == 3) { CFG.wintercrown = on; nl_save_bool(@"wintercrown", on); }
+    }
+    [self toast:[NSString stringWithFormat:@"%@ %@", on ? @"enabled" : @"disabled", @""]];
+}
+
+// labelled row with a control on the right
+- (void)row:(NSString*)t y:(CGFloat)y ctrl:(UIView*)ctrl {
+    [self.content addSubview:[self lab:t x:10 y:y w:UI_W - NAV_W - 16 - 76 h:22 s:10 c:0xC8D6E8 b:NO]];
+    ctrl.frame = CGRectMake(UI_W - NAV_W - 16 - ctrl.frame.size.width, y, ctrl.frame.size.width, ctrl.frame.size.height);
+    [self.content addSubview:ctrl];
+}
+
+- (void)checkRow:(NSString*)t on:(BOOL)on y:(CGFloat)y tag:(NSInteger)tag {
     UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.frame = f; b.tag = tag;
-    b.backgroundColor = nl_col(0x24242A);
-    b.layer.borderWidth = 1; b.layer.borderColor = nl_col(0x3A3A42).CGColor;
-    b.layer.cornerRadius = 3;
+    b.frame = CGRectMake(8, y, UI_W - NAV_W - 32, 22);
+    b.tag = tag;
+    UILabel* g = [self lab:(on ? @"◆" : @"◇") x:0 y:0 w:16 h:22 s:11 c:(on ? 0x3D7EFF : 0x5C7292) b:NO];
+    g.tag = 41;
+    [b addSubview:g];
+    [b addSubview:[self lab:t x:18 y:0 w:b.bounds.size.width - 24 h:22 s:10 c:0xC8D6E8 b:NO]];
+    [b addTarget:self action:@selector(checkTapped:) forControlEvents:UIControlEventTouchUpInside];
+    [self.content addSubview:b];
+}
+
+- (void)checkTapped:(UIButton*)b {
+    UILabel* g = (UILabel*)[b viewWithTag:41];
+    BOOL on = [g.text isEqualToString:@"◇"];      // flip
+    g.text = on ? @"◆" : @"◇";
+    g.textColor = on ? nl_col(0x3D7EFF) : nl_col(0x5C7292);
+    NSInteger tag = b.tag;
+    if (tag < 1000) { if (tag < (NSInteger)gPrefKeys().count) pref_set(gPrefKeys()[tag], on); }
+    else {
+        NSInteger k = tag - 1000;
+        if (k == 1) { CFG.gallery = on; nl_save_bool(@"gallery", on); }
+        else if (k == 2) { CFG.autoswap = on; nl_save_bool(@"autoswap", on); }
+        else if (k == 3) { CFG.wintercrown = on; nl_save_bool(@"wintercrown", on); }
+    }
+}
+
+- (UISlider*)slider:(NSString*)t value:(float)v min:(float)mn max:(float)mx y:(CGFloat)y tag:(NSInteger)tag {
+    [self.content addSubview:[self lab:t x:10 y:y w:140 h:18 s:10 c:0xC8D6E8 b:NO]];
+    UISlider* s = [[UISlider alloc] initWithFrame:CGRectMake(10, y + 18, UI_W - NAV_W - 60, 20)];
+    s.minimumValue = mn; s.maximumValue = mx; s.value = v;
+    s.minimumTrackTintColor = nl_col(0x3D7EFF);
+    s.maximumTrackTintColor = nl_col(0x1B2B41);
+    s.thumbTintColor = nl_col(0xDCE7F5);
+    s.tag = tag;
+    [s addTarget:self action:@selector(sliderMoved:) forControlEvents:UIControlEventValueChanged];
+    [self.content addSubview:s];
+    UILabel* val = [self lab:[NSString stringWithFormat:@"%.1f", v]
+                       x:UI_W - NAV_W - 46 y:y w:36 h:18 s:10 c:0xE6EFFB b:YES];
+    val.textAlignment = NSTextAlignmentRight; val.tag = 9000 + tag;
+    [self.content addSubview:val];
+    return s;
+}
+
+- (void)sliderMoved:(UISlider*)s {
+    UILabel* v = (UILabel*)[self.content viewWithTag:9000 + s.tag];
+    v.text = [NSString stringWithFormat:@"%.1f", s.value];
+    if (s.tag == 1) { CFG.col = (int)s.value; nl_save_int(@"col", CFG.col); }
+    else if (s.tag == 2) { CFG.rank = (int)s.value; nl_save_int(@"rank", CFG.rank); }
+    else { nl_save_str([NSString stringWithFormat:@"slider_%ld", (long)s.tag],
+                       [NSString stringWithFormat:@"%.2f", s.value]); }
+}
+
+- (UIButton*)button:(NSString*)t x:(CGFloat)x y:(CGFloat)y w:(CGFloat)w h:(CGFloat)h sel:(SEL)sel primary:(BOOL)primary {
+    UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(x, y, w, h);
+    b.backgroundColor = primary ? nl_col(0x2F6BE0) : nl_col(0x132238);
+    b.layer.cornerRadius = 5; b.layer.borderWidth = 1;
+    b.layer.borderColor = (primary ? nl_col(0x3D7EFF) : nl_col(0x22364F)).CGColor;
     [b setTitle:t forState:UIControlStateNormal];
-    [b setTitleColor:nl_col(0xD8D8DC) forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    [b addTarget:self action:@selector(stepTouch:) forControlEvents:UIControlEventTouchUpInside];
+    [b setTitleColor:(primary ? UIColor.whiteColor : nl_col(0xC8D6E8)) forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
+    [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
 
-- (void)paintCheck:(UIView*)box mark:(UILabel*)mark on:(BOOL)on {
-    box.backgroundColor = on ? nl_col(BRAND_ACCENT) : nl_col(0x1B1B1F);
-    box.layer.borderColor = (on ? nl_col(BRAND_ACCENT) : nl_col(0x3A3A42)).CGColor;
-    mark.hidden = !on;
-}
-
-// ImGui-metric checkbox row: 22pt tall, 12pt box, label at 26, no card chrome.
-- (UIButton*)checkRow:(CGFloat)y title:(NSString*)t on:(BOOL)on tag:(NSInteger)tag {
-    UIButton* row = [UIButton buttonWithType:UIButtonTypeCustom];
-    row.frame = CGRectMake(0, y, self.panel.bounds.size.width, 22);
-    row.tag = tag;
-    [row addTarget:self action:@selector(toggleRow:) forControlEvents:UIControlEventTouchUpInside];
-
-    UIView* box = [[UIView alloc] initWithFrame:CGRectMake(8, 5, 12, 12)];
-    box.tag = 900; box.userInteractionEnabled = NO;
-    box.layer.borderWidth = 1; box.layer.cornerRadius = 2;
-    [row addSubview:box];
-
-    UILabel* mark = [self mkLabel:@"✓" frame:CGRectMake(0, -4, 12, 16) size:10 color:BRAND_ACCENT_INK bold:YES];
-    mark.textAlignment = NSTextAlignmentCenter; mark.tag = 901;
-    [box addSubview:mark];
-
-    [row addSubview:[self mkLabel:t frame:CGRectMake(26, 0, row.bounds.size.width - 40, 22)
-                            size:12 color:0xD8D8DC bold:NO]];
-    [self paintCheck:box mark:mark on:on];
-    return row;
-}
-
-- (void)toggleRow:(UIButton*)b {
-    UIView* box = [b viewWithTag:900];
-    UILabel* mark = (UILabel*)[box viewWithTag:901];
-    BOOL on = mark.hidden;                       // hidden == off, so this is the flip
-    [self paintCheck:box mark:mark on:on];
-    if (b.tag == 0) { CFG.gallery = on; nl_save_bool(@"gallery", on); [self toast:on ? @"Showcase wall on" : @"Showcase wall off"]; }
-    else if (b.tag == 1) { CFG.autoswap = on; nl_save_bool(@"autoswap", on); [self toast:on ? @"Auto-buy on" : @"Auto-buy off"]; }
-    else if (b.tag == 4) { CFG.wintercrown = on; nl_save_bool(@"wintercrown", on); [self toast:on ? @"Winter Crown on" : @"Winter Crown off"]; }
-}
-
-// label at 26, [−] value [+] right-aligned, 24pt tall.
-- (UIView*)stepRow:(CGFloat)y title:(NSString*)t value:(int)v tag:(NSInteger)tag {
-    CGFloat W = self.panel.bounds.size.width;
-    UIView* row = [[UIView alloc] initWithFrame:CGRectMake(0, y, W, 24)];
-    [row addSubview:[self mkLabel:t frame:CGRectMake(26, 0, W - 150, 24) size:12 color:0xD8D8DC bold:NO]];
-    [row addSubview:[self stepBtn:@"−" frame:CGRectMake(W - 90, 2, 20, 20) tag:1000 + tag]];
-    [row addSubview:[self stepBtn:@"+" frame:CGRectMake(W - 32, 2, 20, 20) tag:2000 + tag]];
-    UILabel* val = [self mkLabel:[NSString stringWithFormat:@"%d", v]
-                           frame:CGRectMake(W - 68, 0, 34, 24) size:12 color:BRAND_ACCENT bold:YES];
-    val.textAlignment = NSTextAlignmentCenter; val.tag = 3000 + tag;
-    [row addSubview:val];
-    return row;
-}
-
-- (void)stepTouch:(UIButton*)b {
-    BOOL plus = b.tag >= 2000;
-    NSInteger tag = plus ? b.tag - 2000 : b.tag - 1000;
-    UILabel* val = (UILabel*)[self.contentView viewWithTag:3000 + tag];
-    int v = 0;
-    if (tag == 2) {
-        v = CFG.col + (plus ? 1 : -1);
-        if (v < 0) v = 0;
-        if (v > 36) v = 36;
-        CFG.col = v; nl_save_int(@"col", v);
-    } else if (tag == 3) {
-        v = CFG.rank + (plus ? 1 : -1);
-        if (v < 0) v = 0;
-        if (v > 500) v = 500;
-        CFG.rank = v; nl_save_int(@"rank", v);
-    } else {
-        return;
-    }
-    val.text = [NSString stringWithFormat:@"%d", v];
-}
-
+// ---------------------------------------------------------------- shell
 - (void)build {
-    CGFloat W = 300;
-    CGFloat SH = [UIScreen mainScreen].bounds.size.height;
-    CGFloat H = MIN(400.f, SH * 0.62f);
-    CGFloat py = MAX(12.f, MIN(140.f, SH - H - 12.f));
-    self.panel = [[UIView alloc] initWithFrame:CGRectMake(24, py, W, H)];
-    self.panel.backgroundColor = nl_col(0x0F0F12);
-    self.panel.layer.cornerRadius = 4; self.panel.layer.masksToBounds = YES;
-    self.panel.layer.borderWidth = 1; self.panel.layer.borderColor = nl_col(0x2A2A30).CGColor;
-    self.panel.hidden = YES; self.panel.alpha = CFG.opacity;
+    CGFloat sw = [UIScreen mainScreen].bounds.size.width;
+    CGFloat sh = [UIScreen mainScreen].bounds.size.height;
+    CGFloat k = MIN(1.f, MIN((sw - 16.f) / UI_W, (sh - 16.f) / UI_H));
+    self.panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UI_W, UI_H)];
+    self.panel.center = CGPointMake(sw / 2, sh / 2);
+    self.panel.transform = CGAffineTransformMakeScale(k, k);
+    self.panel.backgroundColor = [nl_col(0x081019) colorWithAlphaComponent:0.94];
+    self.panel.layer.cornerRadius = 10; self.panel.layer.masksToBounds = YES;
+    self.panel.layer.borderWidth = 1; self.panel.layer.borderColor = nl_col(0x24405F).CGColor;
+    self.panel.hidden = YES;
 
-    // ---- title bar (draggable)
-    UIView* bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, W, 22)];
-    bar.backgroundColor = nl_col(0x1B1B21);
-    [bar addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)]];
-    [self.panel addSubview:bar];
+    // title bar
+    UILabel* title = [self lab:[NSString stringWithFormat:@"%s %s", BRAND_NAME, BRAND_TAG]
+                             x:0 y:8 w:UI_W h:20 s:12 c:0xE6EFFB b:YES];
+    title.textAlignment = NSTextAlignmentCenter;
+    [self.panel addSubview:title];
+    UIView* line = [[UIView alloc] initWithFrame:CGRectMake(0, 32, UI_W, 1)];
+    line.backgroundColor = nl_col(0x1B2B41);
+    [self.panel addSubview:line];
 
-    UIImage* mark = nl_brand_icon();
-    CGFloat tx = 8;
-    if (mark) {
-        UIImageView* iv = [[UIImageView alloc] initWithImage:mark];
-        iv.frame = CGRectMake(6, 3, 16, 16);
-        iv.layer.cornerRadius = 3; iv.layer.masksToBounds = YES;
-        [bar addSubview:iv];
-        tx = 28;
-    }
-    [bar addSubview:[self mkLabel:[NSString stringWithFormat:@"%s %s", BRAND_NAME, BRAND_TAG]
-                            frame:CGRectMake(tx, 0, W - 70, 22) size:12 color:0xE6E6EA bold:YES]];
+    // left rail
+    UIView* rail = [[UIView alloc] initWithFrame:CGRectMake(0, 33, NAV_W, UI_H - 33)];
+    rail.backgroundColor = [nl_col(0x0A1522) colorWithAlphaComponent:0.85];
+    [self.panel addSubview:rail];
+    UIView* rline = [[UIView alloc] initWithFrame:CGRectMake(NAV_W, 33, 1, UI_H - 33)];
+    rline.backgroundColor = nl_col(0x1B2B41);
+    [self.panel addSubview:rline];
 
-    UIButton* col = [UIButton buttonWithType:UIButtonTypeCustom];
-    col.frame = CGRectMake(W - 26, 2, 20, 18);
-    [col setTitle:@"–" forState:UIControlStateNormal];
-    [col setTitleColor:nl_col(0x9A9AA2) forState:UIControlStateNormal];
-    [col addTarget:self action:@selector(close) forControlEvents:UIControlEventTouchUpInside];
-    [bar addSubview:col];
-
-    // ---- tab strip
-    self.tabBar = [[UIView alloc] initWithFrame:CGRectMake(0, 22, W, 22)];
-    self.tabBar.backgroundColor = nl_col(0x141418);
-    [self.panel addSubview:self.tabBar];
-    NSArray* names = @[@"VISUAL", @"BATTLE", @"ACCOUNT", @"KEY"];
-    self.tabButtons = [NSMutableArray array];
-    CGFloat tw = W / names.count;
+    NSArray* names = @[@"ESP", @"Memory", @"Room", @"Minimap", @"Stream", @"Account", @"Skins", @"Settings"];
+    NSArray* syms  = @[@"circle.grid.cross", @"memorychip", @"person.2", @"map", @"dot.radiowaves.left.and.right",
+                       @"person.crop.circle", @"paintpalette", @"gearshape"];
+    self.navItems = [NSMutableArray array];
+    CGFloat ny = 10;
     for (NSUInteger i = 0; i < names.count; ++i) {
-        UIButton* t = [UIButton buttonWithType:UIButtonTypeCustom];
-        t.frame = CGRectMake(i * tw, 0, tw, 22);
-        t.tag = 100 + i;
-        [t setTitle:names[i] forState:UIControlStateNormal];
-        t.titleLabel.font = [UIFont systemFontOfSize:10 weight:UIFontWeightBold];
-        [t addTarget:self action:@selector(selectTab:) forControlEvents:UIControlEventTouchUpInside];
-        UIView* u = [[UIView alloc] initWithFrame:CGRectMake(8, 20, tw - 16, 2)];
-        u.backgroundColor = nl_col(BRAND_ACCENT);
-        u.tag = 1; u.hidden = YES;
-        [t addSubview:u];
-        [self.tabBar addSubview:t];
-        [self.tabButtons addObject:t];
+        UIButton* b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.frame = CGRectMake(8, ny, NAV_W - 16, 38);
+        b.tag = 500 + i;
+        b.layer.cornerRadius = 6;
+        UIImage* im = nil;
+        if (@available(iOS 13.0, *)) im = [UIImage systemImageNamed:syms[i]];
+        UIImageView* iv = [[UIImageView alloc] initWithImage:im];
+        iv.frame = CGRectMake((NAV_W - 16 - 15) / 2, 4, 15, 15);
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.tintColor = nl_col(0x8FA3BF);
+        iv.tag = 2;
+        [b addSubview:iv];
+        UILabel* l = [self lab:names[i] x:0 y:20 w:NAV_W - 16 h:14 s:8 c:0x8FA3BF b:NO];
+        l.textAlignment = NSTextAlignmentCenter; l.tag = 3;
+        [b addSubview:l];
+        [b addTarget:self action:@selector(navTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [rail addSubview:b];
+        [self.navItems addObject:b];
+        ny += 41;
     }
 
-    // ---- content
-    self.contentView = [[UIScrollView alloc] initWithFrame:CGRectMake(0, 44, W, H - 64)];
-    self.contentView.showsVerticalScrollIndicator = NO;
-    self.contentView.backgroundColor = UIColor.clearColor;
-    [self.panel addSubview:self.contentView];
+    // content
+    self.content = [[UIScrollView alloc] initWithFrame:CGRectMake(NAV_W + 8, 40, UI_W - NAV_W - 16, UI_H - 66)];
+    self.content.showsVerticalScrollIndicator = NO;
+    [self.panel addSubview:self.content];
 
-    // ---- status line
-    self.status = [[UILabel alloc] initWithFrame:CGRectMake(0, H - 20, W, 20)];
-    self.status.backgroundColor = nl_col(BRAND_ACCENT_DEEP);
-    self.status.textColor = UIColor.whiteColor;
-    self.status.textAlignment = NSTextAlignmentCenter;
-    self.status.font = [UIFont systemFontOfSize:10 weight:UIFontWeightSemibold];
-    self.status.alpha = 0; self.status.userInteractionEnabled = NO;
+    // status line
+    self.status = [self lab:@"" x:NAV_W + 8 y:UI_H - 22 w:UI_W - NAV_W - 40 h:16 s:9 c:0x63D08A b:NO];
+    self.status.alpha = 0;
     [self.panel addSubview:self.status];
 
-    self.tabIndex = 0;
-    [self paintTabs];
-    [self rebuildContent];
+    self.section = 0;
+    [self paintNav];
+    [self rebuild];
 }
 
-- (void)selectTab:(UIButton*)b {
-    self.tabIndex = b.tag - 100;
-    [self paintTabs];
-    [self rebuildContent];
-    if (self.tabIndex == 2) [self refreshAcct];
+- (void)navTapped:(UIButton*)b {
+    self.section = b.tag - 500;
+    [self paintNav];
+    [self rebuild];
+    if (self.section == 5) [self refreshAcct];
 }
 
-- (void)paintTabs {
-    for (UIButton* t in self.tabButtons) {
-        BOOL on = (t.tag - 100) == self.tabIndex;
-        [t setTitleColor:(on ? nl_col(BRAND_ACCENT) : nl_col(0x8A8A92)) forState:UIControlStateNormal];
-        [t viewWithTag:1].hidden = !on;
+- (void)paintNav {
+    for (UIButton* b in self.navItems) {
+        BOOL on = (b.tag - 500) == self.section;
+        b.backgroundColor = on ? [nl_col(0x3D7EFF) colorWithAlphaComponent:0.18] : UIColor.clearColor;
+        ((UIImageView*)[b viewWithTag:2]).tintColor = on ? nl_col(0x3D7EFF) : nl_col(0x8FA3BF);
+        ((UILabel*)[b viewWithTag:3]).textColor = on ? nl_col(0xE6EFFB) : nl_col(0x8FA3BF);
     }
 }
 
 - (void)dragPanel:(UIPanGestureRecognizer*)g {
     if (g.state != UIGestureRecognizerStateChanged) return;
     CGPoint d = [g translationInView:self.root];
-    CGRect f = self.panel.frame;
-    f.origin.x += d.x; f.origin.y += d.y;
-    CGSize s = self.root.bounds.size;
-    if (f.origin.x < 0) f.origin.x = 0;
-    if (f.origin.y < 0) f.origin.y = 0;
-    if (f.origin.x + f.size.width > s.width) f.origin.x = s.width - f.size.width;
-    if (f.origin.y + f.size.height > s.height) f.origin.y = s.height - f.size.height;
-    self.panel.frame = f;
+    self.panel.center = CGPointMake(self.panel.center.x + d.x, self.panel.center.y + d.y);
     [g setTranslation:CGPointZero inView:self.root];
 }
 
-- (UILabel*)section:(NSString*)t y:(CGFloat*)y {
-    UILabel* l = [self mkLabel:t frame:CGRectMake(8, *y, self.panel.bounds.size.width - 16, 18)
-                         size:10 color:0x7A7A82 bold:YES];
-    *y += 18;
-    return l;
+// ---------------------------------------------------------------- sections
+- (void)rebuild {
+    for (UIView* v in [self.content.subviews copy]) [v removeFromSuperview];
+    CGFloat W = UI_W - NAV_W - 16;
+    CGFloat y = 0;
+
+    switch (self.section) {
+        case 0: {   // ESP
+            [self header:@"[ESP]" sub:@"Player, monster & alert overlays." y:y]; y += 54;
+            [self slider:@"Fov Camera" value:70 min:40 max:120 y:y tag:3]; y += 44;
+            [self row:@"Boxes" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_box") y:y tag:1]]; y += 26;
+            [self row:@"Names" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_name") y:y tag:2]]; y += 26;
+            [self row:@"Health" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_health") y:y tag:3]]; y += 26;
+            [self row:@"Distance" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_distance") y:y tag:4]]; y += 26;
+            [self row:@"Snaplines" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_lines") y:y tag:5]]; y += 30;
+            [self row:@"ESP master" y:y ctrl:[self pill:pref_b(@"TIFFANY_esp_enable") y:y tag:0]]; y += 30;
+            [self.content addSubview:[self lab:@"Team filter, hero icons and alert rings follow in the next build."
+                                            x:10 y:y w:W - 20 h:14 s:8 c:0x5C7292 b:NO]];
+            y += 18;
+        } break;
+
+        case 1: {   // Memory (battle)
+            [self header:@"[Memory]" sub:@"Aimbot, combos, retribution & auto swap." y:y]; y += 54;
+            [self tabs:@[@"Aimbot", @"Auto Swap"] index:0 y:y tag:0]; y += 30;
+            [self row:@"Aimbot" y:y ctrl:[self pill:pref_b(@"TIFFANY_aim_enable") y:y tag:6]]; y += 26;
+            [self row:@"Drone view" y:y ctrl:[self pill:pref_b(@"TIFFANY_drone_enable") y:y tag:7]]; y += 26;
+            [self row:@"Auto buy / swap" y:y ctrl:[self pill:CFG.autoswap y:y tag:1002]]; y += 26;
+            [self row:@"Winter Crown" y:y ctrl:[self pill:CFG.wintercrown y:y tag:1003]]; y += 26;
+            [self checkRow:@"Lord" on:NO y:y tag:1050]; y += 22;
+            [self checkRow:@"Turtle" on:NO y:y tag:1051]; y += 22;
+            y += 6;
+            UITextField* items = [[UITextField alloc] initWithFrame:CGRectMake(8, y, W - 16, 24)];
+            items.backgroundColor = nl_col(0x0B1524);
+            items.layer.borderWidth = 1; items.layer.borderColor = nl_col(0x22364F).CGColor;
+            items.layer.cornerRadius = 4;
+            items.textColor = nl_col(0xC8D6E8);
+            items.font = [UIFont fontWithName:@"Menlo" size:10] ?: [UIFont systemFontOfSize:10];
+            items.text = [NSString stringWithUTF8String:CFG.items.c_str()];
+            items.placeholder = @"1001,1002,1003";
+            [items addTarget:self action:@selector(itemsChanged:) forControlEvents:UIControlEventEditingDidEnd];
+            [self.content addSubview:items];
+            y += 30;
+        } break;
+
+        case 2: {   // Room
+            [self header:@"[Room]" sub:@"Ally & enemy roster for this match." y:y]; y += 54;
+            [self tabs:@[@"Allies", @"Enemies", @"Draft"] index:0 y:y tag:0]; y += 30;
+            UIView* t = [self card:CGRectMake(0, y, W, 90)];
+            NSArray* cols = @[@"Name", @"Status", @"WinRate", @"Rank", @"Hero"];
+            CGFloat cx = 8;
+            for (NSString* c in cols) {
+                [t addSubview:[self lab:c x:cx y:6 w:60 h:14 s:8 c:0x7C92B2 b:YES]];
+                cx += 62;
+            }
+            [t addSubview:[self lab:@"Join a match to populate the roster." x:8 y:34 w:W - 16 h:14 s:9 c:0x5C7292 b:NO]];
+            [self.content addSubview:t]; y += 98;
+        } break;
+
+        case 3: {   // Minimap
+            [self header:@"[Minimap]" sub:@"Custom minimap tracking & overlay." y:y]; y += 54;
+            [self row:@"Enabled" y:y ctrl:[self pill:NO y:y tag:1100]]; y += 26;
+            [self checkRow:@"Show minimap bounds" on:NO y:y tag:1150]; y += 22;
+            [self checkRow:@"Show all creep" on:NO y:y tag:1151]; y += 22;
+            [self checkRow:@"Show respawn time" on:NO y:y tag:1152]; y += 22;
+            [self slider:@"Icon size" value:36 min:16 max:72 y:y tag:10]; y += 44;
+            [self slider:@"HP ring" value:5 min:1 max:12 y:y tag:11]; y += 44;
+            [self.content addSubview:[self lab:@"Minimap backend is not wired in this build."
+                                            x:10 y:y w:W - 20 h:14 s:8 c:0x5C7292 b:NO]];
+            y += 18;
+        } break;
+
+        case 4: {   // Stream
+            [self header:@"[Stream]" sub:@"Stream live ESP data to another device." y:y]; y += 54;
+            [self.content addSubview:[self lab:@"Room: (offline)" x:10 y:y w:W - 20 h:18 s:10 c:0xC8D6E8 b:NO]]; y += 22;
+            UIButton* copy = [self button:@"Copy Link" x:8 y:y w:100 h:26 sel:@selector(noop:) primary:NO];
+            UIButton* regen = [self button:@"Regenerate" x:114 y:y w:100 h:26 sel:@selector(noop:) primary:NO];
+            [self.content addSubview:copy]; [self.content addSubview:regen]; y += 36;
+            [self row:@"Start stream" y:y ctrl:[self pill:NO y:y tag:1200]]; y += 32;
+            [self.content addSubview:[self lab:@"Relay server is not part of this build."
+                                            x:10 y:y w:W - 20 h:14 s:8 c:0x5C7292 b:NO]];
+            y += 18;
+        } break;
+
+        case 5: {   // Account
+            [self header:@"[Account]" sub:@"Back up and restore game accounts." y:y]; y += 54;
+            UIView* c = [self card:CGRectMake(0, y, W, 66)];
+            c.layer.borderColor = nl_col(0x2E7D5B).CGColor;
+            [c addSubview:[self lab:@"Current account" x:10 y:6 w:W - 20 h:16 s:10 c:0x8EE6A8 b:YES]];
+            self.acct = [self lab:@"uid —  ·  lv —" x:10 y:24 w:W - 20 h:14 s:9 c:0xC8D6E8 b:NO];
+            self.acct.font = [UIFont fontWithName:@"Menlo" size:9] ?: [UIFont systemFontOfSize:9];
+            [c addSubview:self.acct];
+            [c addSubview:[self lab:@"read from BasicInfoManager" x:10 y:44 w:W - 20 h:12 s:8 c:0x5C7292 b:NO]];
+            [self.content addSubview:c]; y += 74;
+            [self.content addSubview:[self button:@"Refresh" x:8 y:y w:W - 16 h:28 sel:@selector(refreshAcct) primary:YES]];
+            y += 36;
+        } break;
+
+        case 6: {   // Skins
+            [self header:@"[Skins]" sub:@"Browse and spoof your collection wall." y:y]; y += 54;
+            [self row:@"Showcase wall" y:y ctrl:[self pill:CFG.gallery y:y tag:1001]]; y += 30;
+            [self slider:@"Collector level" value:CFG.col min:0 max:36 y:y tag:1]; y += 44;
+            [self slider:@"Display rank" value:CFG.rank min:0 max:500 y:y tag:2]; y += 46;
+            [self.content addSubview:[self button:@"Apply" x:8 y:y w:(W - 20) / 2 h:28 sel:@selector(applyNow) primary:YES]];
+            [self.content addSubview:[self button:@"Restore" x:12 + (W - 20) / 2 y:y w:(W - 20) / 2 h:28 sel:@selector(restoreAll) primary:NO]];
+            y += 36;
+            [self.content addSubview:[self lab:@"Collection wall is the real module; badge and counts follow it."
+                                            x:10 y:y w:W - 20 h:14 s:8 c:0x5C7292 b:NO]];
+            y += 18;
+        } break;
+
+        default: {  // Settings
+            [self header:@"[Settings]" sub:@"License, language & app preferences." y:y]; y += 54;
+            self.lic = [[UITextField alloc] initWithFrame:CGRectMake(8, y, W - 16, 26)];
+            self.lic.backgroundColor = nl_col(0x0B1524);
+            self.lic.layer.borderWidth = 1; self.lic.layer.borderColor = nl_col(0x22364F).CGColor;
+            self.lic.layer.cornerRadius = 4;
+            self.lic.textColor = nl_col(0xC8D6E8); self.lic.tintColor = nl_col(0x3D7EFF);
+            self.lic.font = [UIFont fontWithName:@"Menlo" size:10] ?: [UIFont systemFontOfSize:10];
+            self.lic.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            self.lic.autocorrectionType = UITextAutocorrectionTypeNo;
+            self.lic.placeholder = @"license key (8+ chars)";
+            if (!CFG.license.empty()) self.lic.text = [NSString stringWithUTF8String:CFG.license.c_str()];
+            [self.content addSubview:self.lic]; y += 32;
+            [self.content addSubview:[self button:(CFG.licenseOk ? @"Activated" : @"Activate")
+                                                x:8 y:y w:W - 16 h:26 sel:@selector(activate) primary:YES]];
+            y += 34;
+            self.licStatus = [self lab:(CFG.licenseOk ? @"bound to this device" : @"")
+                                     x:10 y:y w:W - 20 h:14 s:8 c:0x7C92B2 b:NO];
+            [self.content addSubview:self.licStatus]; y += 20;
+            [self row:@"Three-finger menu" y:y ctrl:[self pill:NO y:y tag:1300]]; y += 26;
+            [self row:@"FPS counter" y:y ctrl:[self pill:pref_b(@"nl_fps") y:y tag:1301]]; y += 30;
+            [self.content addSubview:[self lab:@"Local license gate — nothing is sent anywhere."
+                                            x:10 y:y w:W - 20 h:14 s:8 c:0x5C7292 b:NO]];
+            y += 18;
+        } break;
+    }
+
+    self.content.contentSize = CGSizeMake(W, y + 8);
 }
 
-- (void)rebuildContent {
-    for (UIView* v in [self.contentView.subviews copy]) [v removeFromSuperview];
-    CGFloat W = self.panel.bounds.size.width;
-    CGFloat y = 6;
-
-    if (self.tabIndex == 0) {                       // VISUAL
-        UILabel* s = [self section:@"COLLECTION" y:&y];
-        [self.contentView addSubview:s];
-        [self.contentView addSubview:[self checkRow:y title:@"Showcase skin wall" on:CFG.gallery tag:0]]; y += 22;
-        [self.contentView addSubview:[self stepRow:y title:@"Collector level" value:CFG.col tag:2]]; y += 26;
-        [self.contentView addSubview:[self stepRow:y title:@"Display rank" value:CFG.rank tag:3]]; y += 30;
-
-        UIButton* apply = [self stepBtn:@"APPLY" frame:CGRectMake(8, y, (W - 24) / 2, 24) tag:0];
-        apply.backgroundColor = nl_col(0x1E2A22);
-        apply.layer.borderColor = nl_col(BRAND_ACCENT).CGColor;
-        [apply setTitleColor:nl_col(BRAND_ACCENT) forState:UIControlStateNormal];
-        [apply removeTarget:self action:@selector(stepTouch:) forControlEvents:UIControlEventTouchUpInside];
-        [apply addTarget:self action:@selector(applyNow) forControlEvents:UIControlEventTouchUpInside];
-        [self.contentView addSubview:apply];
-
-        UIButton* rst = [self stepBtn:@"RESTORE" frame:CGRectMake(W / 2 + 4, y, (W - 24) / 2, 24) tag:0];
-        rst.backgroundColor = nl_col(0x2A1A1A);
-        rst.layer.borderColor = nl_col(0x6B2A2A).CGColor;
-        [rst setTitleColor:nl_col(0xE07070) forState:UIControlStateNormal];
-        [rst removeTarget:self action:@selector(stepTouch:) forControlEvents:UIControlEventTouchUpInside];
-        [rst addTarget:self action:@selector(restoreAll) forControlEvents:UIControlEventTouchUpInside];
-        [self.contentView addSubview:rst];
-        y += 32;
-    }
-    else if (self.tabIndex == 1) {                  // BATTLE
-        UILabel* s = [self section:@"BATTLE ASSIST" y:&y];
-        [self.contentView addSubview:s];
-        [self.contentView addSubview:[self checkRow:y title:@"Auto-buy / swap" on:CFG.autoswap tag:1]]; y += 22;
-        [self.contentView addSubview:[self checkRow:y title:@"Winter Crown passive" on:CFG.wintercrown tag:4]]; y += 26;
-
-        UILabel* ih = [self section:@"PRIORITY ITEMS" y:&y];
-        [self.contentView addSubview:ih];
-        UITextField* items = [[UITextField alloc] initWithFrame:CGRectMake(8, y, W - 16, 24)];
-        items.backgroundColor = nl_col(0x1B1B1F);
-        items.layer.borderWidth = 1; items.layer.borderColor = nl_col(0x2E2E36).CGColor;
-        items.layer.cornerRadius = 3;
-        items.textColor = nl_col(0xD8D8DC);
-        items.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
-        items.text = [NSString stringWithUTF8String:CFG.items.c_str()];
-        items.placeholder = @"1001,1002,1003";
-        items.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
-        items.tag = 500;
-        [items addTarget:self action:@selector(itemsChanged:) forControlEvents:UIControlEventEditingDidEnd];
-        [self.contentView addSubview:items];
-        y += 32;
-
-        [self.contentView addSubview:[self mkLabel:@"probe dumps on first enable" frame:CGRectMake(8, y, W - 16, 16)
-                                             size:9 color:0x6E6E76 bold:NO]]; y += 20;
-    }
-    else if (self.tabIndex == 2) {                  // ACCOUNT
-        UILabel* s = [self section:@"SELF" y:&y];
-        [self.contentView addSubview:s];
-        self.acct = [self mkLabel:@"account: (open game session)" frame:CGRectMake(8, y, W - 16, 34)
-                             size:11 color:0x8EE6A8 bold:NO];
-        self.acct.numberOfLines = 2;
-        self.acct.font = [UIFont fontWithName:@"Menlo" size:10] ?: [UIFont systemFontOfSize:10];
-        [self.contentView addSubview:self.acct];
-        y += 40;
-
-        UIButton* ref = [self stepBtn:@"REFRESH" frame:CGRectMake(8, y, W - 16, 24) tag:0];
-        [ref removeTarget:self action:@selector(stepTouch:) forControlEvents:UIControlEventTouchUpInside];
-        [ref addTarget:self action:@selector(refreshAcct) forControlEvents:UIControlEventTouchUpInside];
-        [self.contentView addSubview:ref];
-        y += 32;
-    }
-    else {                                          // KEY
-        UILabel* s = [self section:@"LICENSE" y:&y];
-        [self.contentView addSubview:s];
-        self.lic = [[UITextField alloc] initWithFrame:CGRectMake(8, y, W - 16, 24)];
-        self.lic.backgroundColor = nl_col(0x1B1B1F);
-        self.lic.layer.borderWidth = 1; self.lic.layer.borderColor = nl_col(BRAND_ACCENT).CGColor;
-        self.lic.layer.cornerRadius = 3;
-        self.lic.textColor = nl_col(0xD8D8DC); self.lic.tintColor = nl_col(BRAND_ACCENT);
-        self.lic.font = [UIFont fontWithName:@"Menlo" size:11] ?: [UIFont systemFontOfSize:11];
-        self.lic.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        self.lic.autocorrectionType = UITextAutocorrectionTypeNo;
-        self.lic.placeholder = @"8+ characters";
-        if (!CFG.license.empty()) self.lic.text = [NSString stringWithUTF8String:CFG.license.c_str()];
-        [self.contentView addSubview:self.lic];
-        y += 32;
-
-        UIButton* act = [self stepBtn:(CFG.licenseOk ? @"ACTIVATED" : @"ACTIVATE")
-                                frame:CGRectMake(8, y, W - 16, 24) tag:0];
-        act.backgroundColor = CFG.licenseOk ? nl_col(0x1E2A22) : nl_col(0x24242A);
-        act.layer.borderColor = (CFG.licenseOk ? nl_col(BRAND_ACCENT) : nl_col(0x3A3A42)).CGColor;
-        [act setTitleColor:(CFG.licenseOk ? nl_col(BRAND_ACCENT) : nl_col(0xD8D8DC)) forState:UIControlStateNormal];
-        [act removeTarget:self action:@selector(stepTouch:) forControlEvents:UIControlEventTouchUpInside];
-        [act addTarget:self action:@selector(activate) forControlEvents:UIControlEventTouchUpInside];
-        [self.contentView addSubview:act];
-        y += 30;
-
-        self.licStatus = [self mkLabel:(CFG.licenseOk ? @"bound to this device" : @"")
-                                 frame:CGRectMake(8, y, W - 16, 16) size:10 color:0x7A7A82 bold:NO];
-        [self.contentView addSubview:self.licStatus];
-        y += 20;
-    }
-
-    self.contentView.contentSize = CGSizeMake(W, y + 6);
-}
+- (void)noop:(UIButton*)b { [self toast:@"not wired in this build"]; }
 
 - (void)itemsChanged:(UITextField*)f {
     NSString* s = [f.text stringByReplacingOccurrencesOfString:@" " withString:@""];
     if (s.length == 0) return;
     CFG.items = s.UTF8String;
     nl_save_str(@"items", s);
-    [self toast:@"Item list saved"];
+    [self toast:@"item list saved"];
 }
 
+// ---------------------------------------------------------------- actions
 - (void)applyNow {
-    NSString* sig = [NSString stringWithFormat:@"%d.%d.%d.%d", CFG.col, CFG.rank, CFG.title, (int)[[NSDate date] timeIntervalSince1970]];
+    NSString* sig = [NSString stringWithFormat:@"%d.%d.%d.%d", CFG.col, CFG.rank, CFG.title,
+                     (int)[[NSDate date] timeIntervalSince1970]];
     CFG.sig = sig.UTF8String;
     nl_save_str(@"sig", sig);
     NSString* r = [NSString stringWithUTF8String:nl_run_gallery().c_str()];
-    if (!r || r.length == 0) r = @"applied (local)";
+    if (!r || r.length == 0) r = @"applied";
     [self toast:r];
 }
 - (void)restoreAll {
@@ -742,16 +861,17 @@ static NSString* nl_brand_monogram() {
     CFG.sig = [NSString stringWithFormat:@"r%d", (int)[[NSDate date] timeIntervalSince1970]].UTF8String;
     nl_save_str(@"sig", [NSString stringWithUTF8String:CFG.sig.c_str()]);
     nl_run_gallery();
-    [self toast:@"Restored"];
+    [self rebuild];
+    [self toast:@"restored"];
 }
 - (void)refreshAcct {
     nl_refresh_account();
-    if (g_acct.ok) {
-        self.acct.text = [NSString stringWithFormat:@"uid %s · lv %s\n%s · rank %s",
-            g_acct.uid.c_str(), g_acct.level.c_str(),
-            g_acct.name.empty()?"?":g_acct.name.c_str(), g_acct.rank.c_str()];
-    } else {
-        self.acct.text = @"account: not signed in / lua state pending";
+    if (g_acct.ok && self.acct) {
+        self.acct.text = [NSString stringWithFormat:@"uid %s · lv %s · rank %s",
+                          g_acct.uid.c_str(), g_acct.level.c_str(), g_acct.rank.c_str()];
+        [self toast:@"account read"];
+    } else if (self.acct) {
+        self.acct.text = @"not signed in / lua state pending";
     }
 }
 - (void)activate {
@@ -759,10 +879,12 @@ static NSString* nl_brand_monogram() {
     if (k.length >= 8) {
         CFG.license = k.UTF8String; CFG.licenseOk = true;
         nl_save_str(@"license", k); nl_save_bool(@"license_ok", true);
-        self.licStatus.text = @"Activated (local)"; self.licStatus.textColor = nl_col(BRAND_ACCENT);
-        [self toast:@"License activated"];
+        self.licStatus.text = @"activated (local)";
+        self.licStatus.textColor = nl_col(0x63D08A);
+        [self toast:@"license activated"];
     } else {
-        self.licStatus.text = @"Key too short"; self.licStatus.textColor = nl_col(0xFF6B6B);
+        self.licStatus.text = @"key too short";
+        self.licStatus.textColor = nl_col(0xE07070);
     }
 }
 
@@ -772,7 +894,7 @@ static NSString* nl_brand_monogram() {
     if (self.open) {
         [self.root bringSubviewToFront:self.panel];
         [self.root bringSubviewToFront:self.fab];
-        [self refreshAcct];
+        [self rebuild];
     }
 }
 
@@ -787,7 +909,6 @@ static NSString* nl_brand_monogram() {
     UIViewController* vc = [[UIViewController alloc] init];
     UIView* root = [[UIView alloc] initWithFrame:self.win.bounds];
     root.backgroundColor = UIColor.clearColor;
-    root.userInteractionEnabled = YES;
     vc.view = root;
     self.win.rootViewController = vc;
     self.win.hidden = NO;
@@ -797,31 +918,27 @@ static NSString* nl_brand_monogram() {
     [root addSubview:self.panel];
 
     self.fab = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.fab.frame = CGRectMake(12, 90, 46, 46);
-    self.fab.layer.cornerRadius = 23;
-    self.fab.backgroundColor = [nl_col(0x10231A) colorWithAlphaComponent:0.92];
-    self.fab.layer.borderWidth = 1.5; self.fab.layer.borderColor = nl_col(BRAND_ACCENT).CGColor;
-    self.fab.layer.masksToBounds = YES;
-
-    UIImage* fabIcon = nl_brand_icon();
-    if (fabIcon) {
-        // icon fills the badge; the accent ring stays visible around it
-        UIImageView* iv = [[UIImageView alloc] initWithImage:fabIcon];
-        iv.frame = CGRectMake(3, 3, 40, 40);
-        iv.contentMode = UIViewContentModeScaleAspectFit;
-        iv.layer.cornerRadius = 20; iv.layer.masksToBounds = YES;
+    self.fab.frame = CGRectMake(10, 84, 40, 40);
+    self.fab.layer.cornerRadius = 20;
+    self.fab.backgroundColor = [nl_col(0x0B1524) colorWithAlphaComponent:0.92];
+    self.fab.layer.borderWidth = 1; self.fab.layer.borderColor = nl_col(0x3D7EFF).CGColor;
+    UIImage* ic = nl_brand_icon();
+    if (ic) {
+        UIImageView* iv = [[UIImageView alloc] initWithImage:ic];
+        iv.frame = CGRectMake(4, 4, 32, 32);
+        iv.layer.cornerRadius = 16; iv.layer.masksToBounds = YES;
         iv.userInteractionEnabled = NO;
         [self.fab addSubview:iv];
-        [self.fab setTitle:@"" forState:UIControlStateNormal];
     } else {
         [self.fab setTitle:nl_brand_monogram() forState:UIControlStateNormal];
-        [self.fab setTitleColor:nl_col(BRAND_ACCENT) forState:UIControlStateNormal];
-        self.fab.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBlack];
+        [self.fab setTitleColor:nl_col(0x3D7EFF) forState:UIControlStateNormal];
+        self.fab.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightBlack];
     }
     [self.fab addTarget:self action:@selector(toggleOpen) forControlEvents:UIControlEventTouchUpInside];
     [root addSubview:self.fab];
 
-    if (CFG.hidden) self.fab.hidden = YES;
+    UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)];
+    [self.panel addGestureRecognizer:pan];
 }
 
 - (void)close { if (self.open) [self toggleOpen]; }

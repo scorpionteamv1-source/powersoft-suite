@@ -130,6 +130,9 @@ struct NLConfig {
     std::string sig = "1";
     bool  autoswap = false;
     bool  wintercrown = false;
+    bool  retri = false;      // auto retribution
+    bool  purify = false;     // auto purify
+    bool  combo = false;      // hero combo
     std::string items = "1001,1002,1003";
     std::string license;
     bool  licenseOk = false;
@@ -149,6 +152,9 @@ static void nl_load_config() {
     CFG.sig         = sg ? sg.UTF8String : "1";
     CFG.autoswap    = [d boolForKey:K(@"autoswap")];
     CFG.wintercrown = [d boolForKey:K(@"wintercrown")];
+    CFG.retri       = [d boolForKey:K(@"retri")];
+    CFG.purify      = [d boolForKey:K(@"purify")];
+    CFG.combo       = [d boolForKey:K(@"combo")];
     NSString* it    = [d stringForKey:K(@"items")];
     if (it) CFG.items = it.UTF8String;
     NSString* lic   = [d stringForKey:K(@"license")];
@@ -178,6 +184,9 @@ static void nl_push_cfg(LState* L) {
     LUA.L_pushboolean(L, CFG.autoswap);   LUA.L_setfield(L, -2, "autoswap");
     LUA.L_pushboolean(L, CFG.wintercrown);LUA.L_setfield(L, -2, "wintercrown");
     LUA.L_pushstring(L, CFG.items.c_str()); LUA.L_setfield(L, -2, "items");
+    LUA.L_pushboolean(L, CFG.retri);   LUA.L_setfield(L, -2, "retri");
+    LUA.L_pushboolean(L, CFG.purify);  LUA.L_setfield(L, -2, "purify");
+    LUA.L_pushboolean(L, CFG.combo);   LUA.L_setfield(L, -2, "combo");
     LUA.L_setglobal(L, "CFG");
 }
 
@@ -291,6 +300,117 @@ return "as"
 )ASLUA";
 
 static std::string nl_run_autoswap() { return nl_exec(kAutoSwapLua, "=autoswap"); }
+
+// ---------------------------------------------------------------- battle assist
+// The crack drives Retribution / Purify / hero combo through the game's own Lua
+// battle module, the same way it drives Winter Crown. Method names differ per
+// build, so each action tries a candidate list and calls the first function that
+// exists, pcall-guarded. Whatever hits is recorded in __nl_bt.hits and reported,
+// so the real names land in the log instead of being guessed forever.
+static const char* kBattleLua = R"BTLUA(
+local S = rawget(_G, "__nl_bt")
+if type(S) ~= "table" then
+  S = {hits = {}, last = 0, mod = nil}
+  rawset(_G, "__nl_bt", S)
+end
+S.cfg = CFG
+if not CFG or not (CFG.retri or CFG.purify or CFG.combo) then return "off" end
+
+local function findbattle()
+  for k, v in next, package.loaded do
+    if type(k) == "string" and type(v) == "table" then
+      local l = k:lower()
+      if l:find("battle") and (l:find("bridge") or l:find("ops") or l:find("manager") or l:find("logic")) then
+        return k, v
+      end
+    end
+  end
+  return nil
+end
+local name, m = findbattle()
+if not m then return "no-battle" end
+S.mod = name
+
+local function cast(names, ...)
+  for i = 1, #names do
+    local f = rawget(m, names[i])
+    if type(f) == "function" then
+      local ok, r = pcall(f, ...)
+      if ok then
+        S.hits[names[i]] = (S.hits[names[i]] or 0) + 1
+        S.lastHit = names[i]
+        return true, names[i]
+      end
+    end
+  end
+  return false, nil
+end
+
+local out = {}
+if CFG.retri then
+  local ok, n = cast({"UseRetribution", "CastRetribution", "ReqUseRetribution",
+                      "UseBattleSpell", "CastBattleSpell", "UseSpell"}, 2)
+  if ok then out[#out+1] = "retri:" .. n end
+end
+if CFG.purify then
+  local ok, n = cast({"UsePurify", "CastPurify", "UseSkillPurify", "UseSpell"}, 3)
+  if ok then out[#out+1] = "purify:" .. n end
+end
+if CFG.combo then
+  -- skill order 2 -> 1 -> 3, gated so it does not spam one frame
+  local now = os.time()
+  if now - (S.last or 0) >= 1 then
+    S.last = now
+    local slot = (S.slot or 0) % 3 + 1
+    local order = ({2, 1, 3})[slot]
+    local ok, n = cast({"UseSkill", "CastSkill", "ReqUseSkill", "UseHeroSkill"}, order)
+    if ok then
+      S.slot = slot
+      out[#out+1] = "combo" .. order .. ":" .. n
+    end
+  end
+end
+if #out == 0 then return "idle" end
+return table.concat(out, ",")
+)BTLUA";
+
+static std::string nl_run_battle() { return nl_exec(kBattleLua, "=battle"); }
+
+// One-shot dump of the battle module's own method names, so the candidate lists
+// above can be replaced with the real ones after one match.
+static bool g_probedBattleMod = false;
+static void nl_probe_battle_mod() {
+    const char* code =
+        "local function findbattle()\n"
+        "  for k, v in next, package.loaded do\n"
+        "    if type(k) == 'string' and type(v) == 'table' then\n"
+        "      local l = k:lower()\n"
+        "      if l:find('battle') and (l:find('bridge') or l:find('ops') or l:find('manager') or l:find('logic')) then return k, v end\n"
+        "    end\n"
+        "  end\n"
+        "end\n"
+        "local n, m = findbattle()\n"
+        "if not m then return 'no-battle' end\n"
+        "local out = {n}\n"
+        "for k, v in next, m do\n"
+        "  if type(v) == 'function' and type(k) == 'string' then out[#out+1] = k end\n"
+        "end\n"
+        "table.sort(out)\n"
+        "return table.concat(out, '\\n')\n";
+    std::string r = nl_exec(code, "=battleprobe");
+    if (r.empty()) { nl_log("battle probe: nothing"); return; }
+    std::string path = std::string(NSTemporaryDirectory().UTF8String) + "battle_probe.txt";
+    if (FILE* f = fopen(path.c_str(), "w")) { fwrite(r.data(), 1, r.size(), f); fclose(f); }
+    nl_log("battle probe -> %s", path.c_str());
+    size_t s = 0;
+    for (int i = 0; i < 20 && s < r.size(); ++i) {
+        size_t e = r.find('\n', s);
+        std::string line = r.substr(s, e == std::string::npos ? std::string::npos : e - s);
+        nl_log("bm: %s", line.c_str());
+        if (e == std::string::npos) break;
+        s = e + 1;
+    }
+}
 
 // One-shot diagnostic: when auto-swap is enabled but the battle table is missing,
 // list every package.loaded key that looks battle/item related. This is how the
@@ -523,6 +643,9 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
         if (k == 1) { CFG.gallery = on; nl_save_bool(@"gallery", on); }
         else if (k == 2) { CFG.autoswap = on; nl_save_bool(@"autoswap", on); }
         else if (k == 3) { CFG.wintercrown = on; nl_save_bool(@"wintercrown", on); }
+        else if (k == 4) { CFG.retri = on; nl_save_bool(@"retri", on); g_probedBattleMod = false; }
+        else if (k == 5) { CFG.purify = on; nl_save_bool(@"purify", on); g_probedBattleMod = false; }
+        else if (k == 6) { CFG.combo = on; nl_save_bool(@"combo", on); g_probedBattleMod = false; }
     }
     [self toast:[NSString stringWithFormat:@"%@ %@", on ? @"enabled" : @"disabled", @""]];
 }
@@ -558,6 +681,9 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
         if (k == 1) { CFG.gallery = on; nl_save_bool(@"gallery", on); }
         else if (k == 2) { CFG.autoswap = on; nl_save_bool(@"autoswap", on); }
         else if (k == 3) { CFG.wintercrown = on; nl_save_bool(@"wintercrown", on); }
+        else if (k == 4) { CFG.retri = on; nl_save_bool(@"retri", on); g_probedBattleMod = false; }
+        else if (k == 5) { CFG.purify = on; nl_save_bool(@"purify", on); g_probedBattleMod = false; }
+        else if (k == 6) { CFG.combo = on; nl_save_bool(@"combo", on); g_probedBattleMod = false; }
     }
 }
 
@@ -723,8 +849,9 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
             [self row:@"Drone view" y:y ctrl:[self pill:pref_b(@"TIFFANY_drone_enable") y:y tag:7]]; y += 26;
             [self row:@"Auto buy / swap" y:y ctrl:[self pill:CFG.autoswap y:y tag:1002]]; y += 26;
             [self row:@"Winter Crown" y:y ctrl:[self pill:CFG.wintercrown y:y tag:1003]]; y += 26;
-            [self checkRow:@"Lord" on:NO y:y tag:1050]; y += 22;
-            [self checkRow:@"Turtle" on:NO y:y tag:1051]; y += 22;
+            [self checkRow:@"Auto Retribution" on:CFG.retri y:y tag:1004]; y += 22;
+            [self checkRow:@"Auto Purify" on:CFG.purify y:y tag:1005]; y += 22;
+            [self checkRow:@"Hero combo" on:CFG.combo y:y tag:1006]; y += 24;
             y += 6;
             UITextField* items = [[UITextField alloc] initWithFrame:CGRectMake(8, y, W - 16, 24)];
             items.backgroundColor = nl_col(0x0B1524);
@@ -946,7 +1073,7 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
 
 // ------------------------------------------------------------------ driver
 static void nl_tick() {
-    static double lastGallery = 0, lastAcct = 0, lastAS = 0;
+    static double lastGallery = 0, lastAcct = 0, lastAS = 0, lastBT = 0;
     double now = CFAbsoluteTimeGetCurrent();
     nl_load_config();
     if (!g_L) return;
@@ -959,6 +1086,11 @@ static void nl_tick() {
         lastAS = now;
         if (!g_probedBattle) { g_probedBattle = true; nl_probe_battle_once(); }
         nl_run_autoswap();
+    }
+    if ((CFG.retri || CFG.purify || CFG.combo) && now - lastBT > 0.2) {
+        lastBT = now;
+        if (!g_probedBattleMod) { g_probedBattleMod = true; nl_probe_battle_mod(); }
+        nl_run_battle();
     }
     if (now - lastAcct > 2.0) {
         lastAcct = now;

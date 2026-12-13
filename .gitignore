@@ -1,0 +1,13 @@
+*.dylib
+*.a
+*.o
+*.dSYM/
+deps/
+libs/
+include/
+build/
+.vscode/
+.DS_Store
+Thumbs.db
+*.log
+*.zip

@@ -505,6 +505,7 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
 @property (nonatomic,strong) UIView* panel;
 @property (nonatomic,strong) UIButton* fab;
 @property (nonatomic,strong) UILabel* status;
+@property (nonatomic,strong) UILabel* fps;
 @property (nonatomic,strong) UILabel* acct;
 @property (nonatomic,strong) UITextField* lic;
 @property (nonatomic,strong) UILabel* licStatus;
@@ -536,12 +537,21 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
     return nil;
 }
 
-- (void)toast:(NSString*)t {
-    self.status.text = t;
+- (void)toast:(NSString*)t {    self.status.text = t;
     [UIView animateWithDuration:0.12 animations:^{ self.status.alpha = 1; }];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.8*NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [UIView animateWithDuration:0.3 animations:^{ self.status.alpha = 0; }];
     });
+}
+
+- (void)updateFps:(double)v {
+    if (!self.fps) return;
+    self.fps.hidden = !pref_b(@"nl_fps");
+    if (!self.fps.hidden) self.fps.text = [NSString stringWithFormat:@"%.0f FPS", v];
+}
+
+- (void)threeFinger:(UITapGestureRecognizer*)g {
+    if (pref_b(@"nl_three")) [self toggleOpen];
 }
 
 // ---------------------------------------------------------------- primitives
@@ -792,6 +802,12 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
     self.status = [self lab:@"" x:NAV_W + 8 y:UI_H - 22 w:UI_W - NAV_W - 40 h:16 s:9 c:0x63D08A b:NO];
     self.status.alpha = 0;
     [self.panel addSubview:self.status];
+
+    // fps counter (Settings toggle drives its visibility)
+    self.fps = [self lab:@"-- FPS" x:UI_W - 70 y:8 w:58 h:18 s:9 c:0x63D08A b:YES];
+    self.fps.textAlignment = NSTextAlignmentRight;
+    self.fps.hidden = !pref_b(@"nl_fps");
+    [self.panel addSubview:self.fps];
 
     self.section = 0;
     [self paintNav];
@@ -1066,6 +1082,10 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
 
     UIPanGestureRecognizer* pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragPanel:)];
     [self.panel addGestureRecognizer:pan];
+
+    UITapGestureRecognizer* tap3 = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(threeFinger:)];
+    tap3.numberOfTouchesRequired = 3;
+    [self.root addGestureRecognizer:tap3];
 }
 
 - (void)close { if (self.open) [self toggleOpen]; }
@@ -1073,8 +1093,13 @@ static void pref_set(NSString* k, BOOL v) { [[NSUserDefaults standardUserDefault
 
 // ------------------------------------------------------------------ driver
 static void nl_tick() {
-    static double lastGallery = 0, lastAcct = 0, lastAS = 0, lastBT = 0;
+    static double lastGallery = 0, lastAcct = 0, lastAS = 0, lastBT = 0, lastFrame = 0;
     double now = CFAbsoluteTimeGetCurrent();
+    if (lastFrame > 0) {
+        double dt = now - lastFrame;
+        if (dt > 0.0005) [[NLMenu shared] updateFps:1.0 / dt];
+    }
+    lastFrame = now;
     nl_load_config();
     if (!g_L) return;
 

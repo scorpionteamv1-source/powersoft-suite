@@ -7,7 +7,7 @@ One iOS dylib for **Mobile Legends: Bang Bang** with both halves:
 | **ESP / aim / drone** | overlay boxes, names, health, distance, snaplines, hero discovery, camera zoom, drone view | il2cpp + UIKit overlay (`Game.mm`) |
 | **Collection spoof** | showcase skin wall, collector badge, skin counts, rank/title | the game's own Lua VM (`powersoft.mm`) |
 | **Auto-buy / swap** | priority item purchase, Winter Crown passive | Lua |
-| **Menu** | ESP panel (`Tweak.mm`) + collection/account/license panel (ImGui-metric) | UIKit |
+| **Menu** | NeverLose-style shell: title bar, left icon rail (ESP / Memory / Room / Minimap / Stream / Account / Skins / Settings), header cards, tab strips, Off/On pills, sliders | UIKit |
 
 Both overlays sit at `UIWindowLevelAlert+1` and both are pass-through: they only
 claim touches inside their own panels, so the game keeps input everywhere else.

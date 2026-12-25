@@ -1,0 +1,54 @@
+name: Build Powersoft Suite
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  MOD_NAME: Powersoft
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch Dobby (prebuilt iphoneos arm64 static)
+        run: |
+          set -euo pipefail
+          curl -fsSL -o dobby.tgz \
+            https://github.com/jmpews/Dobby/releases/download/latest/dobby-iphoneos-all.tar.gz
+          tar -xzf dobby.tgz
+          mkdir -p libs include
+          cp build/iphoneos/arm64/libdobby.a libs/libdobby.a
+          cp build/iphoneos/dobby.h include/dobby.h
+          lipo -info libs/libdobby.a
+          lipo -info libs/libdobby.a | grep -q arm64
+
+      - name: Build ${{ env.MOD_NAME }}.dylib
+        run: |
+          set -euo pipefail
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          clang++ -arch arm64 -isysroot "$SDK" -miphoneos-version-min=13.0 \
+            -dynamiclib -O2 -std=c++17 -fobjc-arc -fblocks -fvisibility=hidden \
+            -install_name @executable_path/Frameworks/$MOD_NAME.dylib \
+            -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics \
+            -Isrc -Iinclude -lz \
+            src/Tweak.mm src/Game.mm src/powersoft.mm \
+            -Llibs -ldobby -o "$MOD_NAME.dylib"
+          codesign -s - --force "$MOD_NAME.dylib"
+
+      - name: Verify
+        run: |
+          set -euo pipefail
+          lipo -info "$MOD_NAME.dylib"
+          otool -D "$MOD_NAME.dylib"
+          otool -L "$MOD_NAME.dylib"
+          ls -lh "$MOD_NAME.dylib"
+          test -s "$MOD_NAME.dylib"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.MOD_NAME }}-dylib
+          path: ${{ env.MOD_NAME }}.dylib
+          if-no-files-found: error
